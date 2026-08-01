@@ -6,7 +6,7 @@ import { Camera } from "@mediapipe/camera_utils";
 
 
 export default function FaceScan() {
-    const { user } = useAuth();
+    console.log("FaceScan Loaded");
     const videoRef = useRef<HTMLVideoElement>(null);
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const canvasGraphRef = useRef<HTMLCanvasElement>(null);
@@ -24,6 +24,7 @@ export default function FaceScan() {
 
     const faceMeshRef = useRef<any>(null);
     const cameraRef = useRef<any>(null);
+    const tempCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
 
     const [greenSignal, setGreenSignal] = useState<number[]>([]);
@@ -33,8 +34,15 @@ export default function FaceScan() {
 
     const [progress, setProgress] = useState(0);
     const [isScanning, setIsScanning] = useState(false);
+    const isScanningRef = useRef(false);
 
     const [scanCompleted, setScanCompleted] = useState(false);
+    const scanStartTime = useRef<number>(0);
+
+    useEffect(() => {
+        isScanningRef.current = isScanning;
+    }, [isScanning]);
+
     const analyzeHealth = (
         bpm: number,
         stress: string,
@@ -77,6 +85,7 @@ export default function FaceScan() {
         setRiskLevel(risk);
         setHealthSummary(summary);
     };
+
     const saveReport = async (reportData: any) => {
 
         const user = JSON.parse(
@@ -110,58 +119,206 @@ export default function FaceScan() {
                 }
             );
 
-            const data = await response.json();
-            console.log("SAVE REPORT:", data);
-
+            await response.json();
 
         } catch (error) {
-            console.log("SAVE ERROR:", error);
-
+            console.error("Failed to save scan report:", error);
         }
     };
 
-    const analyzeSignal = (signal: number[]) => {
+    // ============================================================
+    // SIGNAL PROCESSING PIPELINE (rPPG)
+    // Raw Green Signal -> Discard warm-up -> Detrend -> Smooth ->
+    // Adaptive Peak Detection -> BPM
+    // ============================================================
+    const analyzeSignal = (rawSignal: number[]) => {
 
-        if (signal.length < 60)
+        if (rawSignal.length < 60)
             return;
 
-        const avg =
-            signal.reduce((a, b) => a + b, 0) / signal.length;
+        // Discard first ~10 samples: camera auto-exposure/white-balance
+        // still stabilizing right after scan starts, these are garbage.
+        const signal = rawSignal.slice(10);
 
-        let bpm = 72;
+        const scanDuration =
+            (Date.now() - scanStartTime.current) / 1000;
 
-        if (avg < 60)
-            bpm = 70;
+        const effectiveFps =
+            greenSignalRef.current.length / scanDuration;
 
-        else if (avg < 75)
-            bpm = 76;
 
-        else if (avg < 90)
-            bpm = 82;
+        // ---- STEP 1: Detrend (remove slow drift / lighting changes) ----
+        // Subtract a local moving-average baseline (~1 sec window).
+        // This acts like a high-pass filter - kills slow drift, keeps
+        // the fast pulse-driven variation.
+        const baselineWindow = Math.max(
+            5,
+            Math.round(effectiveFps * 1)
+        );
 
-        else
-            bpm = 88;
+        const detrended: number[] = [];
 
-        setHeartRate(bpm);
+        for (let i = 0; i < signal.length; i++) {
+            const start = Math.max(0, i - baselineWindow);
+            const end = Math.min(signal.length, i + baselineWindow + 1);
+            const windowSlice = signal.slice(start, end);
+            const localAvg =
+                windowSlice.reduce((a, b) => a + b, 0) / windowSlice.length;
+            detrended.push(signal[i] - localAvg);
+        }
+
+        // ---- STEP 2: Smooth (remove high-frequency camera noise) ----
+        const filteredSignal = detrended.map(
+            (value, index, arr) => {
+                if (index === 0 || index === arr.length - 1)
+                    return value;
+
+                return (
+                    arr[index - 1] +
+                    value +
+                    arr[index + 1]
+                ) / 3;
+            }
+        );
+
+        // ---- STEP 3: Windowed frequency analysis (multiple estimates -> stable) ----
+        // Instead of one frequency-scan over the whole signal, split it into
+        // overlapping ~8-second windows. Each window gives its own BPM
+        // estimate. A single noisy segment (blink, small movement) can
+        // throw off one window, but taking the MEDIAN across all windows
+        // cancels that out - this is the real stability fix.
+        const windowSeconds = 8;
+        const windowSize = Math.min(
+            filteredSignal.length,
+            Math.max(30, Math.round(effectiveFps * windowSeconds))
+        );
+        const stepSize = Math.max(1, Math.floor(windowSize / 2));
+
+        const bpmEstimates: number[] = [];
+
+        for (
+            let start = 0;
+            start + windowSize <= filteredSignal.length;
+            start += stepSize
+        ) {
+            const segment = filteredSignal.slice(start, start + windowSize);
+            const segN = segment.length;
+
+            const windowedSegment = segment.map((value, i) => {
+                const w = 0.54 - 0.46 * Math.cos((2 * Math.PI * i) / (segN - 1));
+                return value * w;
+            });
+
+            let segBestFreq = 1.2;
+            let segBestPower = -Infinity;
+
+            for (let freqHz = 0.8; freqHz <= 3.0; freqHz += 0.02) {
+                let real = 0;
+                let imag = 0;
+
+                for (let i = 0; i < windowedSegment.length; i++) {
+                    const t = i / effectiveFps;
+                    const angle = 2 * Math.PI * freqHz * t;
+                    real += windowedSegment[i] * Math.cos(angle);
+                    imag += windowedSegment[i] * Math.sin(angle);
+                }
+
+                const power = real * real + imag * imag;
+
+                if (power > segBestPower) {
+                    segBestPower = power;
+                    segBestFreq = freqHz;
+                }
+            }
+
+            bpmEstimates.push(Math.round(segBestFreq * 60));
+        }
+
+
+        let bpm: number;
+
+        if (bpmEstimates.length > 0) {
+            const sorted = [...bpmEstimates].sort((a, b) => a - b);
+            const mid = Math.floor(sorted.length / 2);
+
+            bpm =
+                sorted.length % 2 === 0
+                    ? Math.round((sorted[mid - 1] + sorted[mid]) / 2)
+                    : sorted[mid];
+        } else {
+            const N = filteredSignal.length;
+            const windowedSignal = filteredSignal.map((value, i) => {
+                const w = 0.54 - 0.46 * Math.cos((2 * Math.PI * i) / (N - 1));
+                return value * w;
+            });
+
+            let fallbackFreq = 1.2;
+            let fallbackPower = -Infinity;
+
+            for (let freqHz = 0.8; freqHz <= 3.0; freqHz += 0.02) {
+                let real = 0;
+                let imag = 0;
+
+                for (let i = 0; i < windowedSignal.length; i++) {
+                    const t = i / effectiveFps;
+                    const angle = 2 * Math.PI * freqHz * t;
+                    real += windowedSignal[i] * Math.cos(angle);
+                    imag += windowedSignal[i] * Math.sin(angle);
+                }
+
+                const power = real * real + imag * imag;
+
+                if (power > fallbackPower) {
+                    fallbackPower = power;
+                    fallbackFreq = freqHz;
+                }
+            }
+
+            bpm = Math.round(fallbackFreq * 60);
+        }
+
+        // Physiologically valid range sanity check (not a fake-forcing clamp)
+        bpm = Math.max(40, Math.min(180, bpm));
+
+
 
         bpmHistory.current.push(bpm);
 
+        const validBpms =
+            bpmHistory.current.filter(
+                value => value >= 40 && value <= 180
+            );
+
+        const averageBpm = Math.round(
+            validBpms.reduce((a, b) => a + b, 0) /
+            validBpms.length
+        );
+
+        const recentBpms = validBpms.slice(-5);
+
+        const stableBpm = Math.round(
+            recentBpms.reduce((a, b) => a + b, 0) /
+            recentBpms.length
+        );
+
+        setHeartRate(stableBpm);
+
         const stress =
-            bpm > 95
+            averageBpm > 95
                 ? "High"
-                : bpm > 80
+                : averageBpm > 80
                     ? "Medium"
                     : "Low";
 
         setStressLevel(stress);
 
         analyzeHealth(
-            bpm,
+            averageBpm,
             stress,
             faceQualityRef.current
         );
         return {
-            bpm,
+            bpm: stableBpm,
             stress
         };
     };
@@ -215,17 +372,6 @@ export default function FaceScan() {
 
                 if (prev >= 100) {
 
-
-
-                    console.log(
-                        "Signal Length:",
-                        greenSignalRef.current.length
-                    );
-                    console.log(
-                        "Signal:",
-                        greenSignalRef.current
-                    );
-
                     const result = analyzeSignal(greenSignalRef.current);
 
                     if (result) {
@@ -233,20 +379,11 @@ export default function FaceScan() {
                         setStressLevel(result.stress);
                     }
 
-                    if (result) {
-
-                        setHeartRate(result.bpm);
-
-                        setStressLevel(result.stress);
-
-                    }
                     clearInterval(interval);
 
                     setIsScanning(false);
 
-
                     setScanCompleted(true);
-
 
                     const report = {
                         heartRate: result ? result.bpm : heartRate,
@@ -264,11 +401,11 @@ export default function FaceScan() {
 
                     oldReports.push({
                         date: new Date().toLocaleDateString(),
-                        heartRate: avgBpm,
+                        heartRate: report.heartRate,
                         stressValue:
-                            stress === "High"
+                            report.stressLevel === "High"
                                 ? 100
-                                : stress === "Medium"
+                                : report.stressLevel === "Medium"
                                     ? 70
                                     : 40,
                     });
@@ -294,12 +431,10 @@ export default function FaceScan() {
                     frameCount.current = 0;
                     bpmHistory.current = [];
 
-
                     return 100;
                 }
 
-
-                return prev + 10;
+                return prev + 5;
             });
 
         }, 1000);
@@ -307,10 +442,6 @@ export default function FaceScan() {
         return () => clearInterval(interval);
 
     }, [isScanning]);
-
-    //useEffect(() => {
-    //console.log("Signal Length:", greenSignal.length);
-    //}, [greenSignal]);
 
 
     useEffect(() => {
@@ -380,7 +511,7 @@ export default function FaceScan() {
                             topForehead.y) / 3;
 
                     // box konjam mela poganum
-                    centerY = centerY - 0.06;
+                    centerY = centerY - 0.08;
 
                     // screen veliya pogama clamp pannudhu
                     centerX = Math.min(Math.max(centerX, 0.1), 0.9);
@@ -401,10 +532,10 @@ export default function FaceScan() {
                     canvasCtx.lineWidth = 3;
 
                     canvasCtx.rect(
-                        x - 30,
-                        y - 20,
-                        60,
-                        40
+                        x - 40,
+                        y - 25,
+                        80,
+                        50
                     );
 
                     const foreheadX =
@@ -417,8 +548,11 @@ export default function FaceScan() {
 
                     if (videoRef.current) {
 
-                        const tempCanvas =
-                            document.createElement("canvas");
+                        if (!tempCanvasRef.current) {
+                            tempCanvasRef.current = document.createElement("canvas");
+                        }
+
+                        const tempCanvas = tempCanvasRef.current;
 
                         tempCanvas.width =
                             videoRef.current.videoWidth;
@@ -426,8 +560,7 @@ export default function FaceScan() {
                         tempCanvas.height =
                             videoRef.current.videoHeight;
 
-                        const tempCtx =
-                            tempCanvas.getContext("2d");
+                        const tempCtx = tempCanvas.getContext("2d");
 
                         if (tempCtx) {
 
@@ -437,13 +570,28 @@ export default function FaceScan() {
                                 0
                             );
 
-                            const imageData =
-                                tempCtx.getImageData(
-                                    foreheadX + 20,
-                                    foreheadY + 10,
-                                    60,
-                                    40
-                                );
+                            const safeX = Math.max(
+                                0,
+                                Math.min(
+                                    foreheadX,
+                                    tempCanvas.width - 50
+                                )
+                            );
+
+                            const safeY = Math.max(
+                                0,
+                                Math.min(
+                                    foreheadY,
+                                    tempCanvas.height - 80
+                                )
+                            );
+
+                            const imageData = tempCtx.getImageData(
+                                safeX,
+                                safeY,
+                                100,
+                                60
+                            );
 
                             let green = 0;
 
@@ -455,60 +603,49 @@ export default function FaceScan() {
                                 green += imageData.data[i + 1];
                             }
 
+                            // NOTE: intentionally NOT rounded here.
+                            // Heartbeat-driven variation in the green
+                            // channel is only ~0.1-2 units; rounding to
+                            // an integer destroys that signal entirely.
                             green =
                                 green /
                                 (imageData.data.length / 4);
-                            green = Math.round(green);
-                            console.log("GREEN =", green);
 
-                            if (green > 0) {
+                            if (green > 120) {
+                                faceQualityRef.current = "Excellent";
+                                setFaceQuality("Excellent");
+                            }
+                            else if (green > 90) {
+                                faceQualityRef.current = "Good";
+                                setFaceQuality("Good");
+                            }
+                            else if (green > 60) {
+                                faceQualityRef.current = "Average";
+                                setFaceQuality("Average");
+                            }
+                            else {
+                                faceQualityRef.current = "Poor";
+                                setFaceQuality("Poor");
+                            }
 
+
+                            if (green > 0 && isScanningRef.current) {
                                 frameCount.current++;
 
-                                if (frameCount.current % 3 === 0) {
-                                    setGreenSignal((prev) => {
+                                setGreenSignal((prev) => {
 
-                                        const lastValue =
-                                            prev.length > 0
-                                                ? prev[prev.length - 1]
-                                                : green;
+                                    const updated = [
+                                        ...prev,
+                                        green
+                                    ];
+                                    greenSignalRef.current = updated.slice(-1000);
 
-                                        const smoothGreen =
-                                            (lastValue + green) / 2;
-
-                                        const updated = [
-                                            ...prev,
-                                            smoothGreen
-                                        ];
-                                        greenSignalRef.current = updated.slice(-100);
-
-                                        return updated.slice(-100);
-                                    });
-
-                                }
+                                    return updated.slice(-1000);
+                                });
                             }
 
                         }
                     }
-
-                    // drawConnectors(
-                    // canvasCtx,
-                    //landmarks,
-                    // FACEMESH_TESSELATION,
-                    // {
-                    // color: "#00FFFF",
-                    //lineWidth: 1,
-                    //}
-                    //);
-
-                    //  drawLandmarks(
-                    //canvasCtx,
-                    //landmarks,
-                    //{
-                    //color: "#00FF00",
-                    //radius: 1,
-                    //}
-                    //);
 
                 }
 
@@ -533,8 +670,8 @@ export default function FaceScan() {
         navigator.mediaDevices
             .getUserMedia({
                 video: {
-                    width: 1280,
-                    height: 720,
+                    width: 640,
+                    height: 480,
                     facingMode: "user",
                 },
             })
@@ -556,7 +693,6 @@ export default function FaceScan() {
                     }, 1000);
 
                     cameraRef.current = new Camera(
-
                         videoRef.current,
                         {
                             onFrame: async () => {
@@ -566,8 +702,8 @@ export default function FaceScan() {
                                     });
                                 }
                             },
-                            width: 1280,
-                            height: 720,
+                            width: 640,
+                            height: 480,
                         }
                     );
 
@@ -635,6 +771,10 @@ export default function FaceScan() {
                         <button
                             onClick={() => {
 
+                                if (!faceDetected) {
+                                    alert("Please position your face inside the frame.");
+                                    return;
+                                }
 
                                 setProgress(0);
                                 setScanCompleted(false);
@@ -649,11 +789,12 @@ export default function FaceScan() {
                                 setStressLevel("Normal");
                                 setRiskLevel("Low");
 
-
                                 setHealthSummary("");
 
+                                scanStartTime.current = Date.now();
                                 setIsScanning(true);
                             }}
+
                             disabled={isScanning}
                             className={`w-full text-white p-3 rounded-lg ${isScanning
                                 ? "bg-gray-400 cursor-not-allowed"
